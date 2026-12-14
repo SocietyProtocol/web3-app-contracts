@@ -7,7 +7,9 @@ import "@openzeppelin/contracts-upgradeable/token/ERC1155/extensions/ERC1155Supp
 import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/utils/cryptography/EIP712Upgradeable.sol";
+import "@openzeppelin/contracts-upgradeable/utils/NoncesUpgradeable.sol";
 import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import "./ISocietyBadgeHook.sol";
 
 /// @title Society Protocol Badges
@@ -19,7 +21,8 @@ contract SocietyProtocolBadges is
     AccessControlUpgradeable,
     ERC1155SupplyUpgradeable,
     UUPSUpgradeable,
-    EIP712Upgradeable
+    EIP712Upgradeable,
+    NoncesUpgradeable
 {
     /// @notice Role required to create or modify "official" protocol badges.
     bytes32 public constant OFFICIAL_BADGE_CREATOR_ROLE =
@@ -43,6 +46,15 @@ contract SocietyProtocolBadges is
     /// @dev EIP-712 typehash for invitations.
     bytes32 private constant INVITE_TYPEHASH =
         keccak256("Invite(address inviter,address invitee,uint256 nonce,uint256 expiry)");
+    /// @dev EIP-712 typehash for relayed profile creation.
+    bytes32 private constant CREATE_PROFILE_TYPEHASH =
+        keccak256("CreateProfile(address user,string metadataURI,uint256 nonce,uint256 deadline)");
+    /// @dev EIP-712 typehash for relayed profile URI updates.
+    bytes32 private constant UPDATE_PROFILE_URI_TYPEHASH =
+        keccak256("UpdateProfileURI(address user,uint256 id,string newUri,uint256 nonce,uint256 deadline)");
+    /// @dev EIP-712 typehash for relayed invitation acceptance.
+    bytes32 private constant ACCEPT_INVITE_TYPEHASH =
+        keccak256("AcceptInvite(address invitee,address inviter,uint256 inviteNonce,uint256 inviteExpiry,uint256 nonce,uint256 deadline)");
 
     /// @notice Returns true if inviter has already had their invite accepted by invitee.
     mapping(address => mapping(address => bool)) public hasInvited;
@@ -203,6 +215,8 @@ contract SocietyProtocolBadges is
     error TooManyPermissionRules();
     /// @notice The hook address provided is already set on this badge.
     error HookAlreadySet();
+    /// @notice A zero address was provided where a valid address is required.
+    error InvalidAddress();
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -218,6 +232,7 @@ contract SocietyProtocolBadges is
         __ERC1155Supply_init();
         __UUPSUpgradeable_init();
         __EIP712_init("SocietyProtocol", "1");
+        __Nonces_init();
 
         _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
         _grantRole(CONTRACT_UPGRADER_ROLE, msg.sender);
@@ -277,7 +292,8 @@ contract SocietyProtocolBadges is
                 minters,
                 transferers,
                 burners,
-                editors
+                editors,
+                msg.sender
             );
     }
 
@@ -289,7 +305,48 @@ contract SocietyProtocolBadges is
     function createProfile(
         string memory metadataURI
     ) external returns (uint256) {
-        if (profileBadgeId[msg.sender] != 0) revert ProfileAlreadyExists();
+        return _createProfile(msg.sender, metadataURI);
+    }
+
+    /**
+     * @notice Creates a user's unique profile badge via an EIP-712 signature submitted by a relayer.
+     * @param user The address that will own the profile badge and signed the authorization.
+     * @param metadataURI Metadata link for the user's profile.
+     * @param deadline Unix timestamp after which the signature is no longer valid.
+     * @param sig EIP-712 signature from `user` (EOA ECDSA or ERC-1271 contract signature).
+     * @return pid The newly created profile badge ID.
+     */
+    function createProfileWithSig(
+        address user,
+        string calldata metadataURI,
+        uint256 deadline,
+        bytes calldata sig
+    ) external returns (uint256) {
+        if (user == address(0)) revert InvalidAddress();
+        if (block.timestamp > deadline) revert SignatureExpired();
+
+        uint256 nonce = _useNonce(user);
+        bytes32 digest = _hashTypedDataV4(
+            keccak256(
+                abi.encode(
+                    CREATE_PROFILE_TYPEHASH,
+                    user,
+                    keccak256(bytes(metadataURI)),
+                    nonce,
+                    deadline
+                )
+            )
+        );
+        if (!_isValidSig(user, digest, sig)) revert InvalidSignature();
+
+        return _createProfile(user, metadataURI);
+    }
+
+    function _createProfile(
+        address user,
+        string memory metadataURI
+    ) internal returns (uint256) {
+        if (profileBadgeId[user] != 0) revert ProfileAlreadyExists();
 
         uint256[] memory empty = new uint256[](0);
         address[] memory noEditors = new address[](0);
@@ -304,18 +361,16 @@ contract SocietyProtocolBadges is
             empty,
             empty,
             empty,
-            noEditors
+            noEditors,
+            user
         );
 
-        // Mark as profile badge before minting so _update can enforce the supply cap
+        // Mark as profile badge and assign owner before minting (CEI) so _update authorizes
+        // the single initial mint to `user` without mutating canMint storage.
         isProfileBadge[pid] = true;
-
-        // Temporarily allow self-minting for the creation transaction
-        canMint[pid].push(PERM_SELF);
-        profileBadgeId[msg.sender] = pid;   // set before _mint (CEI)
-        _mint(msg.sender, pid, 1, "");
-        canMint[pid].pop();
-        emit ProfileCreated(msg.sender, pid);
+        profileBadgeId[user] = pid;
+        _mint(user, pid, 1, "");
+        emit ProfileCreated(user, pid);
         return pid;
     }
 
@@ -345,7 +400,8 @@ contract SocietyProtocolBadges is
         uint256[] memory minters,
         uint256[] memory transferers,
         uint256[] memory burners,
-        address[] memory editors
+        address[] memory editors,
+        address creator
     ) internal returns (uint256) {
         _validateRules(minters, true);
         _validateRules(transferers, false);
@@ -376,7 +432,7 @@ contract SocietyProtocolBadges is
             emit EditorsUpdated(id, editors[i], true);
         }
 
-        emit BadgeCreated(id, name, isOfficial, isCommunityBadge, msg.sender);
+        emit BadgeCreated(id, name, isOfficial, isCommunityBadge, creator);
         emit BadgePermissions(id, minters, transferers, burners, editors);
         return id;
     }
@@ -544,7 +600,51 @@ contract SocietyProtocolBadges is
      * @notice Specifically for profile badges, allows the user holding it to update their metadata link.
      */
     function updateProfileURI(uint256 id, string memory newUri) external {
-        if (profileBadgeId[msg.sender] != id) revert NotProfileOwner();
+        _updateProfileURI(msg.sender, id, newUri);
+    }
+
+    /**
+     * @notice Updates a user's profile badge metadata URI via an EIP-712 signature submitted by a relayer.
+     * @param user The profile owner who signed the update authorization.
+     * @param id The user's profile badge ID.
+     * @param newUri New metadata URI.
+     * @param deadline Unix timestamp after which the signature is no longer valid.
+     * @param sig EIP-712 signature from `user` (EOA ECDSA or ERC-1271 contract signature).
+     */
+    function updateProfileURIWithSig(
+        address user,
+        uint256 id,
+        string calldata newUri,
+        uint256 deadline,
+        bytes calldata sig
+    ) external {
+        if (user == address(0)) revert InvalidAddress();
+        if (block.timestamp > deadline) revert SignatureExpired();
+
+        uint256 nonce = _useNonce(user);
+        bytes32 digest = _hashTypedDataV4(
+            keccak256(
+                abi.encode(
+                    UPDATE_PROFILE_URI_TYPEHASH,
+                    user,
+                    id,
+                    keccak256(bytes(newUri)),
+                    nonce,
+                    deadline
+                )
+            )
+        );
+        if (!_isValidSig(user, digest, sig)) revert InvalidSignature();
+
+        _updateProfileURI(user, id, newUri);
+    }
+
+    function _updateProfileURI(
+        address user,
+        uint256 id,
+        string memory newUri
+    ) internal {
+        if (id == 0 || profileBadgeId[user] != id) revert NotProfileOwner();
 
         badges[id].metadataURI = newUri;
         emit URI(newUri, id);
@@ -606,7 +706,7 @@ contract SocietyProtocolBadges is
 
     /**
      * @notice Accepts an invitation signed by an inviter.
-     * @dev Caller must be the invitee encoded in the signature — cannot be forwarded.
+     * @dev Caller must be the invitee encoded in the signature — use `acceptInviteWithSig` for relayed acceptance.
      * @param inviter  Address that created and signed the invite.
      * @param nonce    Unique value chosen by the inviter; allows multiple pending invites.
      * @param expiry   Unix timestamp after which the signature is no longer valid.
@@ -618,27 +718,98 @@ contract SocietyProtocolBadges is
         uint256 expiry,
         bytes calldata signature
     ) external {
-        if (inviter == msg.sender) revert SelfInvitation();
-        if (hasInvited[msg.sender][inviter]) revert CircularInvitation();
+        _acceptInvite(msg.sender, inviter, nonce, expiry, signature);
+    }
+
+    /**
+     * @notice Accepts an invitation on behalf of an invitee using EIP-712 signatures from both inviter and invitee.
+     * @param invitee      Address accepting the invitation.
+     * @param inviter      Address that created and signed the invite.
+     * @param inviteNonce  Unique value chosen by the inviter.
+     * @param inviteExpiry Unix timestamp after which the inviter's signature expires.
+     * @param inviterSig   EIP-712 `Invite` signature from `inviter`.
+     * @param deadline     Unix timestamp after which the invitee's `AcceptInvite` signature expires.
+     * @param inviteeSig   EIP-712 `AcceptInvite` signature from `invitee`.
+     */
+    function acceptInviteWithSig(
+        address invitee,
+        address inviter,
+        uint256 inviteNonce,
+        uint256 inviteExpiry,
+        bytes calldata inviterSig,
+        uint256 deadline,
+        bytes calldata inviteeSig
+    ) external {
+        if (invitee == address(0)) revert InvalidAddress();
+        if (block.timestamp > deadline) revert SignatureExpired();
+
+        uint256 nonce = _useNonce(invitee);
+        bytes32 digest = _hashTypedDataV4(
+            keccak256(
+                abi.encode(
+                    ACCEPT_INVITE_TYPEHASH,
+                    invitee,
+                    inviter,
+                    inviteNonce,
+                    inviteExpiry,
+                    nonce,
+                    deadline
+                )
+            )
+        );
+        if (!_isValidSig(invitee, digest, inviteeSig)) revert InvalidSignature();
+
+        _acceptInvite(invitee, inviter, inviteNonce, inviteExpiry, inviterSig);
+    }
+
+    function _acceptInvite(
+        address invitee,
+        address inviter,
+        uint256 inviteNonce,
+        uint256 expiry,
+        bytes memory inviterSig
+    ) internal {
+        if (inviter == invitee) revert SelfInvitation();
+        if (hasInvited[invitee][inviter]) revert CircularInvitation();
         if (block.timestamp > expiry) revert SignatureExpired();
-        if (usedNonces[inviter][nonce]) revert NonceAlreadyUsed();
-        if (hasInvited[inviter][msg.sender]) revert AlreadyInvited();
+        if (usedNonces[inviter][inviteNonce]) revert NonceAlreadyUsed();
+        if (hasInvited[inviter][invitee]) revert AlreadyInvited();
 
         bytes32 digest = _hashTypedDataV4(keccak256(abi.encode(
             INVITE_TYPEHASH,
             inviter,
-            msg.sender,
-            nonce,
+            invitee,
+            inviteNonce,
             expiry
         )));
 
-        if (ECDSA.recover(digest, signature) != inviter) revert InvalidSignature();
+        if (!_isValidSig(inviter, digest, inviterSig)) revert InvalidSignature();
 
-        usedNonces[inviter][nonce] = true;
-        hasInvited[inviter][msg.sender] = true;
-        _invitees[inviter].push(msg.sender);
+        usedNonces[inviter][inviteNonce] = true;
+        hasInvited[inviter][invitee] = true;
+        _invitees[inviter].push(invitee);
 
-        emit UserInvited(inviter, msg.sender, nonce);
+        emit UserInvited(inviter, invitee, inviteNonce);
+    }
+
+    /**
+     * @dev Validates a signature by attempting ECDSA recovery first and falling back to ERC-1271.
+     *      Unlike OZ 5.4 `SignatureChecker.isValidSignatureNow` (which skips ECDSA whenever
+     *      `signer.code.length > 0`), trying ECDSA first preserves support for EIP-7702-delegated EOAs
+     *      whose delegate contract may not implement ERC-1271, while still supporting deployed
+     *      ERC-1271 smart wallets (e.g., Safe).
+     */
+    function _isValidSig(
+        address signer,
+        bytes32 digest,
+        bytes memory sig
+    ) internal view returns (bool) {
+        if (signer == address(0)) return false;
+        (address recovered, ECDSA.RecoverError err, ) = ECDSA.tryRecover(digest, sig);
+        if (err == ECDSA.RecoverError.NoError && recovered == signer) {
+            return true;
+        }
+        return SignatureChecker.isValidERC1271SignatureNow(signer, digest, sig);
     }
 
     /**
@@ -736,35 +907,41 @@ contract SocietyProtocolBadges is
                     rules = canTransfer[id];
                 }
 
-                // CommunityRegistry can mint isCommunityBadge badges without permission checks
-                bool allowed = from == address(0)
+                // CommunityRegistry can mint isCommunityBadge badges without permission checks.
+                // Profile badges can be minted once to their assigned owner (including via relayer).
+                bool allowed = (from == address(0)
                     && hasRole(COMMUNITY_MANAGER_ROLE, msg.sender)
-                    && badges[id].isCommunityBadge;
-                for (uint256 j = 0; j < rules.length; j++) {
-                    uint256 rule = rules[j];
+                    && badges[id].isCommunityBadge)
+                    || (from == address(0)
+                        && isProfileBadge[id]
+                        && profileBadgeId[to] == id);
+                if (!allowed) {
+                    for (uint256 j = 0; j < rules.length; j++) {
+                        uint256 rule = rules[j];
 
-                    if (rule == PERM_EVERYONE) {
-                        allowed = true;
-                        break;
-                    }
-                    if (rule == PERM_SELF) {
-                        if (from == address(0)) {
-                            if (to == msg.sender) {
-                                allowed = true;
-                                break;
-                            }
-                        } else {
-                            if (from == msg.sender) {
-                                allowed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (rule >= STARTING_BADGE_ID) {
-                        // User must hold the required badge effectively (hook check included)
-                        if (super.balanceOf(msg.sender, rule) > 0) {
+                        if (rule == PERM_EVERYONE) {
                             allowed = true;
                             break;
+                        }
+                        if (rule == PERM_SELF) {
+                            if (from == address(0)) {
+                                if (to == msg.sender) {
+                                    allowed = true;
+                                    break;
+                                }
+                            } else {
+                                if (from == msg.sender) {
+                                    allowed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (rule >= STARTING_BADGE_ID) {
+                            // User must hold the required badge effectively (hook check included)
+                            if (super.balanceOf(msg.sender, rule) > 0) {
+                                allowed = true;
+                                break;
+                            }
                         }
                     }
                 }
