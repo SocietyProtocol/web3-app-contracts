@@ -535,13 +535,13 @@ describe("SocietyProtocolBadges - *WithSig UUPS Upgrade", function () {
                     .acceptInviteWithSig(alice.address, alice.address, 1n, inviteExpiry, selfInvSig, deadline, selfAccSig)
             ).to.be.revertedWithCustomError(badges, "SelfInvitation");
 
-            // acceptInviteWithSig with zero inviter reverts with InvalidSignature
+            // acceptInviteWithSig with zero inviter reverts with InvalidAddress
             const zeroInvAccSig = await signAcceptInvite(bob, bob.address, ethers.ZeroAddress, 1n, inviteExpiry, 0n, deadline);
             await expect(
                 badges
                     .connect(relayer)
                     .acceptInviteWithSig(bob.address, ethers.ZeroAddress, 1n, inviteExpiry, "0x", deadline, zeroInvAccSig)
-            ).to.be.revertedWithCustomError(badges, "InvalidSignature");
+            ).to.be.revertedWithCustomError(badges, "InvalidAddress");
         });
     });
 
@@ -749,8 +749,12 @@ describe("SocietyProtocolBadges - *WithSig UUPS Upgrade", function () {
             await badges.connect(relayer).createProfileWithSig(alice.address, "ipfs://alice", deadline, sig);
             const pid = await badges.profileBadgeId(alice.address);
 
-            // Direct mint by owner, relayer, or third party to alice or bob
+            // Direct mint by owner, relayer, or third party to alice or bob (including amount 0 and amount > 1)
             await expect(badges.connect(alice).mint(alice.address, pid, 1, "0x"))
+                .to.be.revertedWithCustomError(badges, "ProfileMustBeUnique");
+            await expect(badges.connect(alice).mint(alice.address, pid, 0, "0x"))
+                .to.be.revertedWithCustomError(badges, "ProfileMustBeUnique");
+            await expect(badges.connect(alice).mint(alice.address, pid, 2, "0x"))
                 .to.be.revertedWithCustomError(badges, "ProfileMustBeUnique");
             await expect(badges.connect(relayer).mint(alice.address, pid, 1, "0x"))
                 .to.be.revertedWithCustomError(badges, "ProfileMustBeUnique");
@@ -989,12 +993,19 @@ describe("SocietyProtocolBadges - *WithSig UUPS Upgrade", function () {
                 });
             }
 
-            // Also verify defaults match Mainnet DAO Safe & Mainnet Badges Proxy
+            // Also verify defaults match Mainnet DAO Safe & Mainnet Badges Proxy, and invalid impl guards work
             const mainnetDefaults = buildSafeUpgradeBatch({ newImplementation: newImplAddr });
             expect(mainnetDefaults.meta.createdFromSafeAddress).to.equal("0xdfdC9DBfDCd87F79636Ef8008B2Ccc5050F27579");
             expect(mainnetDefaults.transactions[0].to).to.equal("0x2313C0cDdc233c92d16c2cfE17DF5fDCcE556763");
             expect(mainnetDefaults.transactions[1].to).to.equal("0x2313C0cDdc233c92d16c2cfE17DF5fDCcE556763");
             expect(mainnetDefaults.transactions[2].to).to.equal("0x2313C0cDdc233c92d16c2cfE17DF5fDCcE556763");
+
+            expect(() =>
+                buildSafeUpgradeBatch({ newImplementation: "0x2313C0cDdc233c92d16c2cfE17DF5fDCcE556763" })
+            ).to.throw("must not equal PROXY_ADDRESS");
+            expect(() =>
+                buildSafeUpgradeBatch({ newImplementation: "0xdfdC9DBfDCd87F79636Ef8008B2Ccc5050F27579" })
+            ).to.throw("must not equal PROXY_ADDRESS");
 
             // Verify implementation updated and role state restored
             expect(await upgrades.erc1967.getImplementationAddress(proxyAddr)).to.equal(newImplAddr);

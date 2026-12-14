@@ -60,6 +60,11 @@ export function buildSafeUpgradeBatch(params: {
     const newImpl = requireValidAddress("NEW_IMPL_ADDRESS", params.newImplementation);
     const proxy = requireValidAddress("PROXY_ADDRESS", params.proxyAddress ?? DEFAULT_MAINNET_BADGES);
     const safe = requireValidAddress("SAFE_ADDRESS", params.safeAddress ?? DEFAULT_DAO_SAFE);
+    if (newImpl === proxy || newImpl === safe) {
+        throw new Error(
+            `NEW_IMPL_ADDRESS (${newImpl}) must not equal PROXY_ADDRESS (${proxy}) or SAFE_ADDRESS (${safe})`
+        );
+    }
     const chainId = params.chainId ?? DEFAULT_CHAIN_ID;
     const createdAt = params.createdAt ?? Date.now();
 

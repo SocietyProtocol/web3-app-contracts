@@ -740,7 +740,7 @@ contract SocietyProtocolBadges is
         uint256 deadline,
         bytes calldata inviteeSig
     ) external {
-        if (invitee == address(0)) revert InvalidAddress();
+        if (invitee == address(0) || inviter == address(0)) revert InvalidAddress();
         if (block.timestamp > deadline) revert SignatureExpired();
 
         uint256 nonce = _useNonce(invitee);
@@ -809,6 +809,7 @@ contract SocietyProtocolBadges is
         if (err == ECDSA.RecoverError.NoError && recovered == signer) {
             return true;
         }
+        if (signer.code.length == 0) return false;
         return SignatureChecker.isValidERC1271SignatureNow(signer, digest, sig);
     }
 
@@ -859,7 +860,7 @@ contract SocietyProtocolBadges is
             // (when totalSupply is still 0 but the first mint is in progress).
             // totalSupply >= 1 blocks any subsequent non-reentrant minting attempts.
             if (isProfileBadge[id] && from == address(0)) {
-                if (totalSupply(id) >= 1 || _profileMintLocked[id]) revert ProfileMustBeUnique();
+                if (values[i] != 1 || totalSupply(id) >= 1 || _profileMintLocked[id]) revert ProfileMustBeUnique();
                 _profileMintLocked[id] = true;
             }
 

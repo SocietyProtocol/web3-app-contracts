@@ -1,4 +1,5 @@
 import { ethers, upgrades, run, network } from "hardhat";
+import type { ContractTransactionResponse } from "ethers";
 
 /**
  * Prepares (and optionally executes on testnets) the UUPS upgrade of SocietyProtocolBadges
@@ -30,20 +31,24 @@ async function main() {
     }
 
     const proxyAddress = ethers.getAddress(rawProxyAddress);
-    const execute =
-        process.env.EXECUTE_UPGRADE === "true" ||
-        process.argv.includes("--execute");
+    const execute = process.env.EXECUTE_UPGRADE === "true";
     const skipVerify = process.env.SKIP_VERIFY === "true";
 
     const [signer] = await ethers.getSigners();
     const { chainId } = await ethers.provider.getNetwork();
     const isLiveNetwork = network.name !== "hardhat" && network.name !== "localhost";
+    const requiredConfirmations = isLiveNetwork ? 6 : 1;
 
     console.log("=== SocietyProtocolBadges *WithSig Upgrade ===");
     console.log("Network:       ", network.name, `(chainId ${chainId.toString()})`);
     console.log("Signer:        ", signer.address);
     console.log("Proxy address: ", proxyAddress);
-    console.log("Mode:          ", execute ? "EXECUTE (forceImport + validateUpgrade + upgradeProxy)" : "PREPARE ONLY (forceImport + validateUpgrade + prepareUpgrade)");
+    console.log(
+        "Mode:          ",
+        execute
+            ? "EXECUTE (forceImport + validateUpgrade + upgradeProxy)"
+            : "PREPARE ONLY (forceImport + validateUpgrade + prepareUpgrade)"
+    );
 
     if (execute && chainId === 1n && process.env.ALLOW_MAINNET_DIRECT_UPGRADE !== "true") {
         throw new Error(
@@ -54,16 +59,31 @@ async function main() {
         );
     }
 
-    const currentImpl = await upgrades.erc1967.getImplementationAddress(proxyAddress);
+    const currentImpl = ethers.getAddress(
+        await upgrades.erc1967.getImplementationAddress(proxyAddress)
+    );
     console.log("Current impl:  ", currentImpl);
 
     const V1Factory = await ethers.getContractFactory("SocietyProtocolBadgesV1");
     const V2Factory = await ethers.getContractFactory("SocietyProtocolBadges");
 
-    // Step 1: Import the deployed V1 proxy into the local OpenZeppelin manifest
-    console.log("\n[1/3] Running upgrades.forceImport against SocietyProtocolBadgesV1...");
+    // Detect whether the proxy is already running a V2 (*WithSig / NoncesUpgradeable) implementation
+    // so we never mis-register a V2 implementation under V1's layout hash during forceImport.
+    let alreadySupportsNonces = false;
     try {
-        await upgrades.forceImport(proxyAddress, V1Factory, { kind: "uups" });
+        const probe = V2Factory.attach(proxyAddress);
+        await probe.nonces(ethers.ZeroAddress);
+        alreadySupportsNonces = true;
+    } catch {
+        alreadySupportsNonces = false;
+    }
+
+    // Step 1: Import the deployed proxy into the local OpenZeppelin manifest using the matching source
+    const importFactory = alreadySupportsNonces ? V2Factory : V1Factory;
+    const importLabel = alreadySupportsNonces ? "SocietyProtocolBadges (V2)" : "SocietyProtocolBadgesV1";
+    console.log(`\n[1/3] Running upgrades.forceImport against ${importLabel}...`);
+    try {
+        await upgrades.forceImport(proxyAddress, importFactory, { kind: "uups" });
         console.log("forceImport succeeded.");
     } catch (err: any) {
         const msg = String(err?.message ?? err);
@@ -85,13 +105,33 @@ async function main() {
         console.log("\n[3/3] Running upgrades.prepareUpgrade (deploying new implementation only)...");
         const prepared = await upgrades.prepareUpgrade(proxyAddress, V2Factory, {
             kind: "uups",
-            redeployImplementation: "always",
+            redeployImplementation: "onchange",
+            getTxResponse: true,
         });
-        if (typeof prepared !== "string") {
-            throw new Error(`Expected implementation address from prepareUpgrade, got: ${JSON.stringify(prepared)}`);
+
+        if (typeof prepared === "string") {
+            // redeployImplementation: "onchange" reused an existing matching implementation
+            newImplAddress = ethers.getAddress(prepared);
+            console.log("Reused existing matching implementation at:", newImplAddress);
+        } else {
+            console.log("Implementation deployment tx:", prepared.hash);
+            console.log(`Waiting for ${requiredConfirmations} confirmation(s)...`);
+            const receipt = await prepared.wait(requiredConfirmations);
+            if (receipt?.contractAddress) {
+                newImplAddress = ethers.getAddress(receipt.contractAddress);
+            } else {
+                // Fallback: resolve cached address from manifest after tx confirmed
+                const resolved = await upgrades.prepareUpgrade(proxyAddress, V2Factory, {
+                    kind: "uups",
+                    redeployImplementation: "onchange",
+                });
+                if (typeof resolved !== "string") {
+                    throw new Error("Could not determine deployed implementation address from receipt or manifest.");
+                }
+                newImplAddress = ethers.getAddress(resolved);
+            }
+            console.log("New implementation deployed at:", newImplAddress);
         }
-        newImplAddress = ethers.getAddress(prepared);
-        console.log("New implementation deployed at:", newImplAddress);
     } else {
         // Verify signer holds CONTRACT_UPGRADER_ROLE before broadcasting
         const proxy = V2Factory.attach(proxyAddress);
@@ -106,24 +146,37 @@ async function main() {
         console.log("\n[3/3] Running upgrades.upgradeProxy...");
         const upgraded = await upgrades.upgradeProxy(proxyAddress, V2Factory, {
             kind: "uups",
-            redeployImplementation: "always",
+            redeployImplementation: "onchange",
         });
         await upgraded.waitForDeployment();
-        const deployTx = upgraded.deploymentTransaction();
-        if (deployTx && isLiveNetwork) {
-            console.log("Waiting for 6 block confirmations...");
-            await deployTx.wait(6);
+
+        const upgradeTx =
+            (upgraded as unknown as { deployTransaction?: ContractTransactionResponse }).deployTransaction ??
+            upgraded.deploymentTransaction();
+        if (!upgradeTx) {
+            throw new Error("upgradeProxy did not return an upgrade transaction response.");
         }
+        console.log("Upgrade tx:", upgradeTx.hash);
+        console.log(`Waiting for ${requiredConfirmations} confirmation(s)...`);
+        await upgradeTx.wait(requiredConfirmations);
+
         newImplAddress = ethers.getAddress(
             await upgrades.erc1967.getImplementationAddress(proxyAddress)
         );
+        if (newImplAddress.toLowerCase() === currentImpl.toLowerCase()) {
+            throw new Error(
+                `Proxy implementation did not change after upgradeProxy (still ${currentImpl}).`
+            );
+        }
         console.log("Proxy upgraded! New implementation:", newImplAddress);
     }
 
     // Verify deployed runtime bytecode size
     const deployedCode = await ethers.provider.getCode(newImplAddress);
     const deployedBytes = (deployedCode.length - 2) / 2;
-    console.log(`Deployed runtime bytecode size: ${deployedBytes} / 24576 bytes (headroom: ${24576 - deployedBytes} bytes)`);
+    console.log(
+        `Deployed runtime bytecode size: ${deployedBytes} / 24576 bytes (headroom: ${24576 - deployedBytes} bytes)`
+    );
 
     // Verify implementation contract on Etherscan (constructor takes no arguments)
     if (isLiveNetwork && !skipVerify) {
@@ -131,6 +184,7 @@ async function main() {
         try {
             await run("verify:verify", {
                 address: newImplAddress,
+                contract: "contracts/Accounts/SocietyProtocolBadges.sol:SocietyProtocolBadges",
                 constructorArguments: [],
             });
             console.log("Etherscan verification succeeded.");
