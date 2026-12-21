@@ -104,14 +104,16 @@ FACTORY_PROXY_ADDRESS=0x... npx hardhat run scripts/upgrade-community-factory.ts
 
 | Contract | Address |
 |---|---|
-| SPEC | `0x21dC59C8D7a333408C6ad5f6b5a17C7161E3D6dd` |
-| SocietyProtocolBadges (proxy) | `0xa3AF0DA9733061Da88b91Ea28740780A887c8ce3` |
-| SocietyProtocolBadges (impl) | `0x12D5c1461C7cb4A84Ba5db20741078a7094Fa7f9` |
-| CommunityWrapper (impl) | `0xb89eee9b1eC855cB4b1B73D1B695C1A46e09228e` |
-| CommunityWrapperFactory (proxy) | `0x22c9FA55a339083a3Dfb2fb9d266E08637e3196e` |
-| CommunityWrapperFactory (impl) | `0x7a338d82988f13bb8c1bd61bC8F7f27A1eA370b9` |
-| SocietyVipManager (proxy) | `0x91715d95004Bd57eDC1E0FD718688CEd475E130A` |
-| SocietyVipManager (impl) | `0xa774D9b7BCBFE319477bE3767Bd84Bb20e4517f6` |
+| SPEC | `0x6AcD7735B3acF0DD677332a599FFfF71C18818BA` |
+| SocietyProtocolBadges (proxy) | `0x2313C0cDdc233c92d16c2cfE17DF5fDCcE556763` |
+| SocietyProtocolBadges (impl) | `0x924F6Bc77089e1aa0333BCF4a9f698112734a3c2` |
+| CommunityWrapper (impl) | `0xc5934fF808e4D7b06d2f3D4fc722B7Cc543Be3E1` |
+| CommunityWrapperFactory (proxy) | `0x84ffd2805af9d0946e02Fe19Cd1eE58228669B0e` |
+| CommunityWrapperFactory (impl) | `0xF29a695E3002dCEd30DE82d1C53e5AE68195E939` |
+| CommunityRegistry (proxy) | `0xEa008f15E1454C79D6AA7B95Dd3E1d39Ba32EB76` |
+| CommunityRegistry (impl) | `0xBa7D6bD750f5D8Fe95c20738d8927BD999605fB4` |
+| SocietyVipManager (proxy) | `0x884026e36e772d72beE641F6C0d78A875e867117` |
+| SocietyVipManager (impl) | `0xA079Dbf5D09f3DcCBdE3f893860a88F0C6EBa9e6` |
 
 ## License
 MIT
